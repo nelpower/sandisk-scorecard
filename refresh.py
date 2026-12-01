@@ -7,8 +7,14 @@ auto 层只用 yfinance(可靠);基本面层走 state.json 手填。镜像 korea
 import os, json, csv, sys, html, math
 from datetime import datetime, timezone, timedelta
 import config as C
+from zoneinfo import ZoneInfo
+from market_session import (check_snapshot, last_completed_pair, quarantine,
+                            session_pair, validated_closes)
 
-ET = timezone(timedelta(hours=-4))   # 美东(近似 EDT,仅用于时间戳显示)
+ET = ZoneInfo("America/New_York")
+EXCHANGE = "XNAS"
+QUARANTINED = {"2026-11-27", "2026-11-30"}
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 def P(*a): return os.path.join(HERE, *a)
 
@@ -50,30 +56,27 @@ def _ret5(closes):
     return round((closes[-1] / closes[-6] - 1) * 100, 1)
 
 # ---------- 数据抓取(yfinance) ----------
-def _closes(tk, period="6mo"):
+def _closes(tk, pair, period="6mo", exchange=EXCHANGE):
     import yfinance as yf
-    h = yf.Ticker(tk).history(period=period)["Close"].dropna()
-    return [float(x) for x in h.tolist()], (h.index[-1].date().isoformat() if len(h) else None)
+    h = yf.Ticker(tk).history(period=period, interval="1d", prepost=False, auto_adjust=True)["Close"].dropna()
+    return [value for _, value in validated_closes(h, pair, exchange)]
 
-def fetch_market():
-    m = {}
-    sn = safe(lambda: _closes("SNDK"), "SNDK")
-    if not sn or not sn[0]:
-        return m  # 行情挂 → 上层熔断保留旧页
-    closes, ddate = sn
-    m["date"] = ddate
+def fetch_market(pair, asof):
+    m = {"date": pair[0], "previous_session": pair[1]}
+    closes = _closes("SNDK", pair)
+    if len(closes) < 50:
+        raise ValueError("SNDK history too short for SMA50")
     m["sndk"] = round(closes[-1], 2)
-    m["sndk_prev"] = round(closes[-2], 2) if len(closes) > 1 else None
-    if m["sndk_prev"]:
-        m["sndk_chg"] = round((m["sndk"] / m["sndk_prev"] - 1) * 100, 2)
+    m["sndk_prev"] = round(closes[-2], 2)
+    m["sndk_chg"] = round((closes[-1] / closes[-2] - 1) * 100, 2)
     m["rsi"] = _rsi(closes)
     m["ema21"] = _ema(closes, 21)
     m["sma50"] = _sma(closes, 50)
     m["sndk_5d"] = _ret5(closes)
     # 同业 5 日
     def r5(tk):
-        v = safe(lambda: _closes(tk, "1mo"), tk)
-        return _ret5(v[0]) if v and v[0] else None
+        v = safe(lambda: _closes(tk, pair, "1mo"), tk)
+        return _ret5(v) if v else None
     m["mu_5d"] = r5("MU"); m["wdc_5d"] = r5("WDC")
     peers = [x for x in (m["mu_5d"], m["wdc_5d"]) if x is not None]
     m["peer_5d"] = round(sum(peers) / len(peers), 1) if peers else None
@@ -82,21 +85,20 @@ def fetch_market():
     m["neocloud_5d"] = round(sum(nc) / len(nc), 1) if nc else None
     # 韩股隔夜(最新一日 %)
     def chg1(tk):
-        v = safe(lambda: _closes(tk, "10d"), tk)
-        if v and v[0] and len(v[0]) > 1:
-            return round((v[0][-1] / v[0][-2] - 1) * 100, 2)
+        v = safe(lambda: _closes(tk, last_completed_pair("XKRX", asof), "10d", "XKRX"), tk)
+        if v:
+            return round((v[-1] / v[-2] - 1) * 100, 2)
         return None
     m["hynix_chg"] = chg1("000660.KS"); m["samsung_chg"] = chg1("005930.KS")
     ov = [x for x in (m["hynix_chg"], m["samsung_chg"]) if x is not None]
     m["overnight"] = round(sum(ov) / len(ov), 2) if ov else None
     # IV30(best-effort:最近到期 ATM 隐含波动)
-    m["iv30"] = safe(fetch_iv, "IV30")
+    m["iv30"] = safe(lambda: fetch_iv(closes[-1]), "IV30")
     return m
 
-def fetch_iv():
+def fetch_iv(px):
     import yfinance as yf
     t = yf.Ticker("SNDK")
-    px = float(t.history(period="1d")["Close"].iloc[-1])
     exps = t.options
     if not exps: return None
     oc = t.option_chain(exps[0])
@@ -202,17 +204,18 @@ def compute(state, m):
 
 # ---------- 历史 ----------
 HIST = P("data_history.csv")
-HCOLS = ["date","sndk","sndk_chg","rsi","sma50","iv30","total","gate_n","fz_lit","status"]
+HCOLS = ["date","sndk","sndk_chg","rsi","sma50","iv30","total","gate_n","fz_lit","status","previous_session","previous_close"]
 def append_history(m, r, state):
     date = m.get("date")
     if not date: return []
     existing = []
     if os.path.exists(HIST):
         with open(HIST, encoding="utf-8") as f:
-            existing = list(csv.DictReader(f))
+            existing = quarantine(list(csv.DictReader(f)), QUARANTINED)
     row = {"date": date, "sndk": m.get("sndk"), "sndk_chg": m.get("sndk_chg"),
            "rsi": m.get("rsi"), "sma50": m.get("sma50"), "iv30": r.get("iv"),
            "total": r["total"], "gate_n": r["gate_n"], "fz_lit": r["fz_lit"], "status": r["short"]}
+    row.update(previous_session=m.get("previous_session"), previous_close=m.get("sndk_prev"))
     existing = [e for e in existing if e.get("date") != date]
     existing.append({k: ("" if row.get(k) is None else row.get(k)) for k in HCOLS})
     existing.sort(key=lambda e: e.get("date", ""))
@@ -227,7 +230,7 @@ def fmt(x, n=0):
     except Exception: return "—"
 
 def render(m, r, state, hist_tail):
-    now = datetime.now(ET).strftime("%Y-%m-%d %H:%M ET")
+    now = m.get("_asof", datetime.now(ET)).strftime("%Y-%m-%d %H:%M ET")
     ddate = m.get("date", "—")
     gate_html = "".join(
         f'<div class="trig {"on" if v else "off"}"><span>{esc(k)}</span><b>{"✅" if v else "⬜"}</b></div>'
@@ -349,19 +352,32 @@ def validate_state(state):
         man[k] = cv
     return warns
 
-def main():
+def main(now=None):
+    now = now or datetime.now(timezone.utc)
+    pair = session_pair(EXCHANGE, now)
+    if pair is None:
+        print("[skip] not a completed regular session; keeping the published snapshot")
+        return
     with open(P("state.json"), encoding="utf-8") as f:
         state = json.load(f)
     warns = validate_state(state)
-    m = fetch_market()
-    if "sndk" not in m:
-        print("[fatal] SNDK 行情抓取失败,保留上次页面", file=sys.stderr); sys.exit(1)
+    m = fetch_market(pair, now)
+    if (m.get("date"), m.get("previous_session")) != pair:
+        raise ValueError("market result does not correspond to the completed session pair")
+    m["_asof"] = now.astimezone(ET)
     m["_warns"] = warns
     r = compute(state, m)
+    available = sorted(row["key"] for row in r["rows"] if row["esrc"] == "auto" and row["e"] is not None)
+    if m.get("iv30") is not None: available.append("live_iv")
+    if os.path.exists(P("status.json")):
+        with open(P("status.json"), encoding="utf-8") as f:
+            check_snapshot(json.load(f), m, available)
     hist_tail = append_history(m, r, state) or []
     with open(P("index.html"), "w", encoding="utf-8") as f:
         f.write(render(m, r, state, hist_tail))
-    status = dict(date=m.get("date"), refreshed=datetime.now(ET).isoformat(timespec="minutes"),
+    status = dict(date=m.get("date"), refreshed=m["_asof"].isoformat(timespec="minutes"),
+                  session_verified=True, previous_session=m["previous_session"], previous_close=m["sndk_prev"],
+                  available_inputs=available,
                   total=r["total"], status=r["short"], gates=r["gates"], gate_n=r["gate_n"],
                   short_ok=r["short_ok"], fz_lit=r["fz_lit"], conf=r["conf"], categories=r["cat"],
                   sndk=m.get("sndk"), rsi=m.get("rsi"), iv30=r.get("iv"), missing=r["missing"], warns=warns)
