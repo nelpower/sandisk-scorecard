@@ -1,16 +1,17 @@
 {
-  "date": "2026-12-17",
-  "refreshed": "2026-12-17T19:51-05:00",
+  "date": "2026-12-18",
+  "refreshed": "2026-12-18T19:44-05:00",
   "session_verified": true,
-  "previous_session": "2026-12-16",
-  "previous_close": 92.01,
+  "previous_session": "2026-12-17",
+  "previous_close": 96.55,
   "available_inputs": [
     "B2",
     "D4",
     "E1",
+    "E3",
     "live_iv"
   ],
-  "total": 29.5,
+  "total": 31.3,
   "status": "只记录",
   "gates": {
     "①情绪极端": true,
@@ -21,19 +22,17 @@
   "gate_n": 3,
   "short_ok": false,
   "fz_lit": 8,
-  "conf": 0.14,
+  "conf": 0.19,
   "categories": {
     "A 价格/供给": 25.7,
     "B 需求源": 20.0,
     "C 中国/长江": 22.0,
-    "D 公司特定": 45.3,
-    "E 情绪/技术": 40.6
+    "D 公司特定": 43.3,
+    "E 情绪/技术": 49.5
   },
-  "sndk": 96.55,
-  "rsi": 47.6,
-  "iv30": 145.6,
-  "missing": [
-    "E3"
-  ],
+  "sndk": 92.32,
+  "rsi": 45.1,
+  "iv30": 80.8,
+  "missing": [],
   "warns": []
 }
